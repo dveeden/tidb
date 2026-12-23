@@ -1492,6 +1492,15 @@ func TestJSONSchemaValid(t *testing.T) {
 		// properties, pattern
 		{[]any{`{"properties": {"a": {"type": "string", "pattern": "^a"}}}`, `{"a": "abc"}`}, 1},
 		{[]any{`{"properties": {"a": {"type": "string", "pattern": "^a"}}}`, `{"a": "cba"}`}, 0},
+
+		// recursive $ref that descends into the document
+		{[]any{`{"type": "object", "properties": {"a": {"$ref": "#"}}}`, `{"a": {"a": {}}}`}, 1},
+		{[]any{`{"type": "object", "properties": {"a": {"$ref": "#"}}}`, `{"a": {"a": 5}}`}, 0},
+		{[]any{`{"type": ["array", "number"], "items": {"$ref": "#"}}`, `[1, [2, [3]]]`}, 1},
+		{[]any{`{"type": ["array", "number"], "items": {"$ref": "#"}}`, `[1, [2, ["a"]]]`}, 0},
+
+		// the same $ref target used more than once for the same value
+		{[]any{`{"$defs": {"n": {"type": "number"}}, "allOf": [{"$ref": "#/$defs/n"}, {"$ref": "#/$defs/n"}]}`, `5`}, 1},
 	}
 	dtbl := tblToDtbl(tbl)
 	for _, tt := range dtbl {
@@ -1511,6 +1520,25 @@ func TestJSONSchemaValid(t *testing.T) {
 					tt["Expected"][0].GetInt64(),
 				),
 			)
+		}
+	}
+
+	// $ref that recurses without descending into the document
+	for _, schema := range []string{
+		`{"$ref": "#"}`,
+		`{"not": {"$ref": "#"}}`,
+		`{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}}`,
+		// Must stop at the first cycle instead of trying every ordering of the references.
+		`{"allOf": [
+			{"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"},
+			{"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}, {"$ref": "#"}]}`,
+	} {
+		f, err := fc.getFunction(ctx, datumsToConstants(types.MakeDatums(schema, `{}`)))
+		require.NoError(t, err)
+		// Evaluate twice to also cover the cached schema.
+		for range 2 {
+			_, err = evalBuiltinFunc(f, ctx, chunk.Row{})
+			require.ErrorIs(t, err, types.ErrInvalidJSONType, schema)
 		}
 	}
 }

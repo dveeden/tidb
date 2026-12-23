@@ -2053,6 +2053,55 @@ func (c *jsonSchemaValidFunctionClass) getFunction(ctx BuildContext, args []Expr
 	return sig, nil
 }
 
+func init() {
+	// The default keywords have to be loaded first, as they would otherwise replace our `$ref`.
+	jsonschema.LoadDraft2019_09()
+	jsonschema.RegisterKeyword("$ref", func() jsonschema.Keyword { return &jsonSchemaRef{} })
+}
+
+// jsonSchemaRef is the `$ref` keyword with protection against infinite recursion.
+// Without this a schema like `{"$ref": "#"}` causes a stack overflow, which is fatal
+// and can't be recovered from.
+type jsonSchemaRef struct {
+	jsonschema.Ref
+}
+
+type jsonSchemaRefVisit struct {
+	ref      *jsonSchemaRef
+	location string
+}
+
+// jsonSchemaRefTracker holds the `$ref` state of a single validation.
+type jsonSchemaRefTracker struct {
+	active   map[jsonSchemaRefVisit]struct{}
+	infinite bool
+}
+
+type jsonSchemaRefTrackerKey struct{}
+
+// ValidateKeyword implements the jsonschema.Keyword interface.
+func (r *jsonSchemaRef) ValidateKeyword(ctx context.Context, currentState *jsonschema.ValidationState, data any) {
+	tracker, ok := ctx.Value(jsonSchemaRefTrackerKey{}).(*jsonSchemaRefTracker)
+	if !ok {
+		r.Ref.ValidateKeyword(ctx, currentState, data)
+		return
+	}
+	if tracker.infinite {
+		return
+	}
+
+	// Recursion is fine as long as it descends into the document. Reaching the same `$ref`
+	// for the same location again while it is still being validated never terminates.
+	visit := jsonSchemaRefVisit{ref: r, location: currentState.InstanceLocation.String()}
+	if _, ok := tracker.active[visit]; ok {
+		tracker.infinite = true
+		return
+	}
+	tracker.active[visit] = struct{}{}
+	defer delete(tracker.active, visit)
+	r.Ref.ValidateKeyword(ctx, currentState, data)
+}
+
 type builtinJSONSchemaValidSig struct {
 	baseBuiltinFunc
 
@@ -2126,9 +2175,14 @@ func (b *builtinJSONSchemaValidSig) evalInt(ctx EvalContext, row chunk.Row) (res
 	if err != nil {
 		return res, false, err
 	}
-	errs, err := schema.ValidateBytes(context.Background(), docDataBin)
+	refTracker := &jsonSchemaRefTracker{active: make(map[jsonSchemaRefVisit]struct{})}
+	errs, err := schema.ValidateBytes(context.WithValue(context.Background(), jsonSchemaRefTrackerKey{}, refTracker), docDataBin)
 	if err != nil {
 		return res, false, err
+	}
+	if refTracker.infinite {
+		return res, false,
+			types.ErrInvalidJSONType.GenWithStackByArgs(1, "json_schema_valid", "object without infinite $ref recursion")
 	}
 	if len(errs) > 0 {
 		return res, false, nil
